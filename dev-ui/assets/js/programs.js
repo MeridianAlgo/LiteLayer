@@ -129,9 +129,13 @@ function _progCard(p, mon) {
       <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>Private repo</button>`;
   }
   if (settled) {
-    links += `<button class="prog-chip toggle ${p.ota === 'self' ? 'private' : ''}" onclick="toggleProgramOta('${esc(p.name)}','${esc(p.ota)}')"
-      title="${p.ota === 'self' ? 'This program runs its own updater — LiteLayer stays out of the way. Click to let LiteLayer check GitHub instead.' : 'LiteLayer checks GitHub for new commits and flags them here. Click if the program manages its own updates.'}">
-      OTA · ${p.ota === 'self' ? 'Self-managed' : 'GitHub'}</button>`;
+    const otaMeta = {
+      github: {label: 'GitHub', cls: '', title: 'LiteLayer checks GitHub for new commits and flags them here. Click to auto-apply them.'},
+      auto:   {label: 'Auto',   cls: '', title: 'LiteLayer pulls and restarts new commits on its own — no clicking. Click to switch to self-managed.'},
+      self:   {label: 'Self-managed', cls: 'private', title: 'This program runs its own updater — LiteLayer stays out of the way. Click to let LiteLayer check GitHub again.'},
+    }[p.ota] || {label: 'GitHub', cls: '', title: ''};
+    links += `<button class="prog-chip toggle ${otaMeta.cls}" onclick="toggleProgramOta('${esc(p.name)}','${esc(p.ota)}')"
+      title="${otaMeta.title}">OTA · ${otaMeta.label}</button>`;
   }
 
   const canRun = !!p.start_command && !['importing', 'error'].includes(p.status);
@@ -236,12 +240,14 @@ async function toggleProgramPublic(name, isPublic) {
 }
 
 async function toggleProgramOta(name, current) {
-  const next = current === 'self' ? 'github' : 'self';
+  const next = {github: 'auto', auto: 'self', self: 'github'}[current] || 'github';
   const r = await api(`/api/programs/${encodeURIComponent(name)}`, {method: 'PUT', body: JSON.stringify({ota: next})});
   if (!r?.ok) { toast('Could not change update mode', 'error'); return; }
-  toast(next === 'self'
-    ? `${name} now manages its own updates — LiteLayer will stop checking GitHub`
-    : `LiteLayer now checks GitHub for ${name} updates`, 'success', 3000);
+  toast({
+    github: `LiteLayer now checks GitHub for ${name} updates`,
+    auto:   `${name} will now update itself automatically — no clicking`,
+    self:   `${name} now manages its own updates — LiteLayer will stop checking`,
+  }[next], 'success', 3000);
   _loadPrograms();
 }
 

@@ -202,20 +202,31 @@ How LiteLayer stores them:
 
 ## Updates (OTA)
 
-Each program has one of two update modes — pick it at import time (Options →
-Updates) or flip the `OTA · …` chip on its card any time:
+Each program has one of three update modes — pick it at import time (Options →
+Updates) or click the `OTA · …` chip on its card to cycle through them:
 
 - **GitHub (default)** — LiteLayer periodically compares your installed copy
   against the repository's latest commit (`git ls-remote`). When GitHub is
   ahead, the card shows an **Update available** badge; clicking **Update** does
   `git pull --ff-only`, reinstalls declared dependencies and restarts the
   program.
+- **Auto** — same check, but LiteLayer applies it for you. A background task
+  runs every 6 hours; any auto-mode program whose GitHub HEAD has moved gets a
+  `git pull --ff-only`, a dependency reinstall and a restart, unattended. Push
+  to `main` and the Pi is running the new code by the next cycle — no clicking.
+  The manual **Update** button still works if you want it sooner. Use this for
+  your own programs where `main` is always deployable; stay on **GitHub** for
+  anything where you want to eyeball a change before it lands.
 - **Self-managed (private OTA)** — for programs that ship their own updater or
   update from somewhere other than the public repo. LiteLayer stops checking
   GitHub and hides its Update button entirely; your program is in charge of
   fetching and applying its own updates. Applying one is easy: after swapping
   its files, the program just exits — systemd (`Restart=always`) brings it back
   up running the new code.
+
+`--ff-only` means auto-update never force-resets your clone: if you've committed
+local changes on the Pi that GitHub can't fast-forward over, the pull is
+skipped (logged, program left running) rather than clobbering your work.
 
 ## Managing programs
 
@@ -225,6 +236,95 @@ journal), **Web port** (fix or set the port the web UI listens on — the LAN
 link, global link and monitor kiosk all re-point immediately), and **Remove**
 (stops the unit, deletes the unit file and the cloned folder — the GitHub
 repository is untouched).
+
+## Resource use — keeping the Pi cool
+
+A program you import runs continuously, so a small inefficiency runs 24/7. On a
+Raspberry Pi that shows up as high CPU and a hot SoC. This section is the
+reference for building a program that idles cheaply — and for fixing one that
+doesn't.
+
+### What LiteLayer already does for you
+
+Every program runs under a systemd unit that de-prioritises it against
+LiteLayer and the OS:
+
+```
+Nice=15        # lowest CPU scheduling priority — background work
+CPUWeight=20   # ~1/5 of the default share when something else wants the CPU
+IOWeight=20    # same idea for disk I/O
+```
+
+This is a **soft** limit. When nothing else is busy, a program still gets the
+whole CPU (nice doesn't cap, it defers). So it keeps the Pi *responsive* under
+contention and stops a background app from making the UI stutter — but it does
+**not** lower your temperature if the program itself is burning cycles. That
+part is up to how the program is written. (LiteLayer applies this to existing
+programs on its next restart, so you don't have to re-import anything.)
+
+### Designing a program that isn't power-hungry
+
+The single biggest win is: **an always-on program should spend almost all its
+time asleep.** A few rules of thumb:
+
+- **Never busy-wait.** A bare `while True:` with no sleep will peg a core at
+  100%. Always `time.sleep()` / `await asyncio.sleep()` between iterations. A
+  loop that polls something every few seconds should sleep those seconds, not
+  spin and check the clock.
+- **Poll as slowly as the job tolerates.** 15–60 s is plenty for most things.
+  If you need to *react* faster than that, prefer a push (webhook, websocket,
+  long-poll) over a tight poll — one blocked-on-read connection costs nothing;
+  a 1-second poll wakes the CPU 86 400 times a day.
+- **Make polls cheap.** Use conditional requests: send `If-None-Match` /
+  `If-Modified-Since` and let the server answer `304 Not Modified` when nothing
+  changed. A 304 is a few bytes and no work — the copybot example does exactly
+  this for its heartbeat.
+- **Back off on errors.** When an API is down, sleep *longer* between retries
+  (e.g. 5 s → 10 s → 30 s), don't hammer it in a tight loop — that's a classic
+  runaway-CPU-and-heat bug.
+- **Do work only when input changed.** Cache the last result; if the new poll
+  matches, skip the expensive processing entirely.
+- **Prefer events over timers for files/drives.** Watch with `inotify` /
+  `pyudev` instead of re-scanning a directory on a timer.
+- **Web UIs: don't auto-refresh hard.** A dashboard that re-fetches every
+  second keeps both the Pi *and* the viewing device warm. Fetch on an interval
+  measured in seconds-to-minutes, or use server-sent events.
+
+### Diagnosing a hot Pi
+
+Find the culprit before changing anything:
+
+```bash
+systemd-cgtop            # live CPU/mem per unit — spot the hungry litelayer-prog-*
+top -o %CPU              # per-process; press 'c' for full command lines
+vcgencmd measure_temp    # current SoC temperature
+journalctl -u litelayer-prog-<name> -f   # is it erroring in a tight retry loop?
+```
+
+If one program is consistently high in `systemd-cgtop`, that's the one to fix —
+start with the loop that has no sleep, or the poll interval that's too tight.
+
+### Hard-capping a runaway program
+
+If a program genuinely needs a ceiling (a CPU-bound job you want throttled, or
+one you can't fix right now), add a systemd drop-in — this is a **hard** cap
+that the soft `Nice`/`CPUWeight` above deliberately isn't:
+
+```bash
+sudo systemctl edit litelayer-prog-<name>
+```
+
+```ini
+[Service]
+CPUQuota=40%      # never use more than 40% of one core
+MemoryMax=256M    # killed and restarted if it exceeds this
+```
+
+`CPUQuota` directly limits heat, at the cost of the program running slower.
+Don't set it on a program that needs bursts of full CPU to keep up — you'll
+just make it fall behind. LiteLayer intentionally leaves this to you per
+program rather than capping everything, because a blanket cap silently breaks
+the programs that legitimately need the whole core.
 
 ## API
 

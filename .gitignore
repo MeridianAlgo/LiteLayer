@@ -1,6 +1,17 @@
+# Python
 __pycache__/
 *.pyc
 venv/
 .env
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# macOS
+.DS_Store
+
+# Local example/background apps (not part of the repo)
 Pulsar/
 Hyperion/

@@ -7,7 +7,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/litelayer
-ExecStart=/opt/litelayer/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --log-level info
+# ponytail: --no-access-log + warning drops a formatted journald line per request
+# (real CPU on a Pi under load); the app already logs what matters itself.
+ExecStart=/opt/litelayer/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-access-log --log-level warning
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

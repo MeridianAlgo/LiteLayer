@@ -61,6 +61,15 @@ WorkingDirectory={workdir}
 ExecStart=/bin/bash -lc {cmd}
 Restart=always
 RestartSec=5
+# Background programs yield to LiteLayer and the OS — a hungry always-on app
+# can't hog the Pi or heat it up while the system stays responsive. It still
+# gets the whole CPU when nothing else wants it.
+# ponytail: soft priority, not a hard CPUQuota — capping arbitrary user
+# programs would silently break the CPU-bound ones. Add CPUQuota per-program if
+# one truly needs a ceiling.
+Nice=15
+CPUWeight=20
+IOWeight=20
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=litelayer-prog-{name}
@@ -125,13 +134,44 @@ def _unit_state(name: str) -> str:
     return out if code >= 0 and out in ("active", "inactive", "failed", "activating") else "unknown"
 
 
-def _write_unit(name: str, prog: dict) -> None:
+def _unit_text(name: str, prog: dict) -> str:
     cmd = shlex.quote(prog["start_command"])
     env_line = f"Environment=PORT={prog['web_port']}\n" if prog.get("web_port") else ""
-    (UNIT_DIR / f"{_unit(name)}.service").write_text(_UNIT_TEMPLATE.format(
+    return _UNIT_TEMPLATE.format(
         name=name, workdir=prog["dir"], env_line=env_line,
-        env_file=ENV_DIR / f"{name}.env", cmd=cmd))
+        env_file=ENV_DIR / f"{name}.env", cmd=cmd)
+
+
+def _write_unit(name: str, prog: dict) -> None:
+    (UNIT_DIR / f"{_unit(name)}.service").write_text(_unit_text(name, prog))
     _run(["systemctl", "daemon-reload"], timeout=15)
+
+
+def refresh_program_units() -> None:
+    """Called at LiteLayer startup: rewrite each program's unit from the current
+    template so unit fixes (e.g. the background CPU priority) ship with OTA
+    updates. Only units whose text actually changed are rewritten and restarted
+    — an unchanged unit is left alone, so this is a no-op on every boot after
+    the one that introduced the change."""
+    changed = []
+    for name, prog in _load().items():
+        if not prog.get("start_command"):
+            continue
+        path = UNIT_DIR / f"{_unit(name)}.service"
+        try:
+            new_text = _unit_text(name, prog)
+            if path.exists() and path.read_text() == new_text:
+                continue
+            path.write_text(new_text)
+            changed.append(name)
+        except OSError:   # dev box without /etc/systemd, or unreadable unit
+            continue
+    if not changed:
+        return
+    _run(["systemctl", "daemon-reload"], timeout=15)
+    for name in changed:   # restart once so the new limits take effect
+        if _unit_state(name) == "active":
+            _run(["systemctl", "restart", "--no-block", _unit(name)], timeout=30)
 
 
 def _detect_start_command(repo_dir: Path) -> Optional[str]:
@@ -520,6 +560,60 @@ def list_programs(_: str = Depends(require_auth)):
             "monitor": {"connected": _monitor_connected(), "program": _monitor_program()}}
 
 
+AUTO_UPDATE_INTERVAL = 6 * 3600   # how often the auto-update loop checks GitHub
+OTA_MODES = ("github", "auto", "self")
+# github = LiteLayer checks GitHub, one-click apply | auto = check + apply
+# unattended | self = the program runs its own updater, LiteLayer stays out.
+
+
+def _local_sha(prog: dict) -> Optional[str]:
+    code, out = _run(["git", "-C", prog["dir"], "rev-parse", "HEAD"], timeout=10)
+    return out if code == 0 else None
+
+
+def _remote_sha(prog: dict) -> Optional[str]:
+    code, out = _run(["git", "ls-remote", prog["repo_url"], "HEAD"], timeout=20,
+                     env=_git_env(prog))
+    return out.split()[0] if code == 0 and out else None
+
+
+def _apply_update(name: str, prog: dict) -> tuple[bool, str]:
+    """git pull --ff-only, reinstall declared deps, restart the unit.
+    Shared by the manual Update button and unattended auto-update."""
+    repo_dir = Path(prog["dir"])
+    code, out = _run(["git", "-C", str(repo_dir), "pull", "--ff-only"], timeout=120,
+                     env=_git_env(prog))
+    if code != 0:
+        return False, f"git pull failed: {out[-300:]}"
+    _imports.setdefault(name, {"phase": "installing"})
+    err = _install_deps(name, repo_dir)
+    _imports.pop(name, None)
+    if err:
+        return False, err
+    if prog.get("start_command"):
+        _run(["systemctl", "restart", _unit(name)], timeout=30)
+        _kiosk_kick(name)
+    return True, out[-200:]
+
+
+def run_auto_updates() -> list[str]:
+    """Pull + restart every program on ota='auto' that has a newer commit on
+    GitHub. Returns the names updated. Called on a timer so the user never has
+    to click Update. ponytail: reuses the manual-update path, one loop, no new
+    dependency or systemd timer."""
+    updated = []
+    for name, prog in _load().items():
+        if prog.get("ota") != "auto" or prog.get("status") == "importing":
+            continue
+        try:
+            local, remote = _local_sha(prog), _remote_sha(prog)
+            if local and remote and local != remote and _apply_update(name, prog)[0]:
+                updated.append(name)
+        except Exception:   # noqa: BLE001 — one bad program can't stall the rest
+            continue
+    return updated
+
+
 @router.get("/updates")
 def check_updates(_: str = Depends(require_auth)):
     """OTA check: compare each program's local commit with its GitHub HEAD.
@@ -528,14 +622,10 @@ def check_updates(_: str = Depends(require_auth)):
     for name, prog in _load().items():
         if prog.get("ota", "github") == "self" or prog.get("status") == "importing":
             continue
-        code, local = _run(["git", "-C", prog["dir"], "rev-parse", "HEAD"], timeout=10)
-        if code != 0:
+        local = _local_sha(prog)
+        remote_sha = _remote_sha(prog)
+        if not local or not remote_sha:
             continue
-        code, remote = _run(["git", "ls-remote", prog["repo_url"], "HEAD"], timeout=20,
-                            env=_git_env(prog))
-        if code != 0 or not remote:
-            continue
-        remote_sha = remote.split()[0]
         result[name] = {
             "update_available": local != remote_sha,
             "local": local[:8],
@@ -551,7 +641,7 @@ class AddProgramRequest(BaseModel):
     web_port: Optional[int] = None
     monitor_command: Optional[str] = None   # runs each time the program goes on the monitor
     token: Optional[str] = None   # GitHub access token for private repos
-    ota: str = "github"   # "github" = LiteLayer checks/pulls | "self" = app updates itself
+    ota: str = "github"   # one of OTA_MODES — github (check) | auto (check+apply) | self
 
 
 def _clean_port(port: Optional[int]) -> Optional[int]:
@@ -575,8 +665,8 @@ def add_program(req: AddProgramRequest, _: str = Depends(require_auth)):
     if not _NAME_RE.fullmatch(name):
         raise HTTPException(400, "Program name must be 1–41 chars: letters, digits, dot, dash.")
     port = _clean_port(req.web_port)
-    if req.ota not in ("github", "self"):
-        raise HTTPException(400, "ota must be 'github' or 'self'")
+    if req.ota not in OTA_MODES:
+        raise HTTPException(400, f"ota must be one of {', '.join(OTA_MODES)}")
     token = (req.token or "").strip() or None
     if token and not _TOKEN_RE.fullmatch(token):
         raise HTTPException(400, "That doesn't look like a GitHub access token.")
@@ -687,8 +777,8 @@ def edit_program(name: str, req: EditProgramRequest, _: str = Depends(require_au
         if req.public is not None:
             prog["public"] = bool(req.public)
         if req.ota is not None:
-            if req.ota not in ("github", "self"):
-                raise HTTPException(400, "ota must be 'github' or 'self'")
+            if req.ota not in OTA_MODES:
+                raise HTTPException(400, f"ota must be one of {', '.join(OTA_MODES)}")
             prog["ota"] = req.ota
         _save(d)
     if prog.get("start_command"):
@@ -705,20 +795,10 @@ def edit_program(name: str, req: EditProgramRequest, _: str = Depends(require_au
 def update_program(name: str, _: str = Depends(require_auth)):
     """git pull the latest, reinstall declared deps, restart the unit."""
     prog = _get(name)
-    repo_dir = Path(prog["dir"])
-    code, out = _run(["git", "-C", str(repo_dir), "pull", "--ff-only"], timeout=120,
-                     env=_git_env(prog))
-    if code != 0:
-        raise HTTPException(500, f"git pull failed: {out[-300:]}")
-    _imports.setdefault(name, {"phase": "installing"})
-    err = _install_deps(name, repo_dir)
-    _imports.pop(name, None)
-    if err:
-        raise HTTPException(500, err)
-    if prog.get("start_command"):
-        _run(["systemctl", "restart", _unit(name)], timeout=30)
-        _kiosk_kick(name)
-    return {"status": "updated", "detail": out[-200:]}
+    ok, detail = _apply_update(name, prog)
+    if not ok:
+        raise HTTPException(500, detail)
+    return {"status": "updated", "detail": detail}
 
 
 @router.delete("/{name}")

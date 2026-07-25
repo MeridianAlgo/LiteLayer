@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -28,9 +29,28 @@ async def lifespan(_app: FastAPI):
     hotplug.start()
     # An armed monitor kiosk keeps its unit file across LiteLayer OTA updates —
     # refresh it from the current template so kiosk fixes apply on restart.
-    from app.routers.programs import refresh_kiosk
+    from app.routers.programs import (refresh_kiosk, refresh_program_units,
+                                       run_auto_updates, AUTO_UPDATE_INTERVAL)
     refresh_kiosk()
-    yield
+    # Reapply the current program-unit template (background CPU priority) to
+    # already-installed programs, so the fix lands without re-editing each one.
+    refresh_program_units()
+
+    # Unattended updates for programs on ota="auto" — pull + restart on a timer
+    # so the user never has to click Update. Blocking git/pip work runs off the
+    # event loop. ponytail: one sleeping task, no systemd timer.
+    async def _auto_update_loop():
+        while True:
+            await asyncio.sleep(AUTO_UPDATE_INTERVAL)
+            try:
+                await asyncio.to_thread(run_auto_updates)
+            except Exception:   # noqa: BLE001 — a bad cycle can't kill the loop
+                pass
+    task = asyncio.create_task(_auto_update_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
 
 
 _version_file = Path(__file__).parent.parent / "VERSION"

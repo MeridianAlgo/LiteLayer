@@ -204,6 +204,65 @@ def test_private_repo_token(authed, monkeypatch):
     assert programs._load()["priv"]["token"] is None
 
 
+def test_auto_update_pulls_only_auto_programs_with_new_commits(authed, monkeypatch):
+    authed.post("/api/programs", json={"repo_url": "o/auto"})
+    authed.post("/api/programs", json={"repo_url": "o/manual"})   # ota=github, left alone
+    programs._imports.clear()
+    with programs._lock:
+        d = programs._load()
+        d["auto"].update(status="ready", start_command="python3 main.py", dir="/opt/auto", ota="auto")
+        d["manual"].update(status="ready", start_command="python3 main.py", dir="/opt/manual")
+        programs._save(d)
+
+    pulled = []
+    def fake_run(cmd, **kw):
+        if cmd[:2] == ["git", "-C"] and cmd[3] == "rev-parse":
+            return 0, "aaaa1111"                          # local sha
+        if cmd[:2] == ["git", "ls-remote"]:
+            return 0, "bbbb2222\tHEAD"                    # remote moved ahead
+        if cmd[:2] == ["git", "-C"] and cmd[3] == "pull":
+            pulled.append(cmd[2]); return 0, "Updating aaaa1111..bbbb2222"
+        return 0, ""
+    monkeypatch.setattr(programs, "_run", fake_run)
+    monkeypatch.setattr(programs, "_install_deps", lambda *a, **k: None)
+
+    assert programs.run_auto_updates() == ["auto"]        # only the auto-mode program
+    assert len(pulled) == 1 and pulled[0].endswith("auto")   # manual one untouched
+
+
+def test_add_rejects_bad_ota_accepts_auto(authed):
+    assert authed.post("/api/programs", json={"repo_url": "o/x", "ota": "nightly"}).status_code == 400
+    r = authed.post("/api/programs", json={"repo_url": "o/y", "ota": "auto"})
+    assert r.status_code == 200
+    assert programs._load()["y"]["ota"] == "auto"
+
+
+def test_refresh_program_units_applies_limits_and_is_idempotent(authed, monkeypatch):
+    authed.post("/api/programs", json={"repo_url": "o/app"})
+    programs._imports.clear()
+    with programs._lock:
+        d = programs._load()
+        d["app"].update(status="ready", start_command="python3 main.py", dir="/opt/x")
+        programs._save(d)
+
+    restarts = []
+    monkeypatch.setattr(programs, "_unit_state", lambda name: "active")
+    def fake_run(cmd, **kw):
+        if cmd[:2] == ["systemctl", "restart"]:
+            restarts.append(cmd[-1])
+        return 0, ""
+    monkeypatch.setattr(programs, "_run", fake_run)
+
+    programs.refresh_program_units()
+    unit = (programs.UNIT_DIR / "litelayer-prog-app.service").read_text()
+    assert "Nice=15" in unit and "CPUWeight=20" in unit   # background priority applied
+    assert restarts == ["litelayer-prog-app"]             # changed unit restarted once
+
+    restarts.clear()
+    programs.refresh_program_units()                      # unchanged → no churn
+    assert restarts == []
+
+
 def test_proxy_unknown_and_private(authed, client):
     assert client.get("/apps/nope/").status_code == 404
 
