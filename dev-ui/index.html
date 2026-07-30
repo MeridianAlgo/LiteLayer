@@ -578,6 +578,17 @@
             <button class="btn btn-danger btn-sm" onclick="resetPi()">Reset Pi</button>
           </div>
         </div>
+        <div class="settings-section danger">
+          <div class="settings-section-title">Remove LiteLayer</div>
+          <div class="toggle-row">
+            <div class="toggle-row-text">Remove LiteLayer from this PC
+              <small>Stops and deletes LiteLayer's services, code and configuration, including your
+                account. <b>Your drives and the files on them are not touched</b> — they are only
+                unmounted, and removal stops if a drive can't be unmounted. This cannot be undone.</small>
+            </div>
+            <button class="btn btn-danger btn-sm" onclick="removeLiteLayer()">Remove</button>
+          </div>
+        </div>
       </div>
 
       <!-- Programs tab -->
@@ -721,6 +732,12 @@
   <span class="spinner" style="width:42px;height:42px;border-width:4px"></span>
   <div style="font-size:18px;font-weight:700">Resetting &amp; reinstalling LiteLayer</div>
   <div id="reset-status" style="font-size:13px;color:var(--text-3);max-width:420px;line-height:1.6">The Pi is downloading the latest version and rebooting. You'll be signed out — this can take a few minutes. Keep this tab open; it reloads automatically when LiteLayer is back.</div>
+</div>
+
+<div id="uninstall-overlay" class="hidden" style="position:fixed;inset:0;z-index:9999;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;text-align:center;padding:24px">
+  <span class="spinner" style="width:42px;height:42px;border-width:4px"></span>
+  <div style="font-size:18px;font-weight:700">Removing LiteLayer</div>
+  <div id="uninstall-status" style="font-size:13px;color:var(--text-3);max-width:440px;line-height:1.6">Stopping services and deleting LiteLayer's files. This page will stop responding when the service shuts down — that means it worked. Your drives and their contents are untouched.</div>
 </div>
 
 <!-- ── Pi Terminal ── -->

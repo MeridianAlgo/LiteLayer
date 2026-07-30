@@ -402,6 +402,43 @@ async function resetPi() {
   _waitForRebootThenReload();
 }
 
+async function removeLiteLayer() {
+  // Three gates, because there is no undo and no reboot back into a working
+  // install: a typed phrase, the account password, and a last plain warning.
+  const typed = prompt(
+    'Remove LiteLayer from this PC?\n\n'
+    + 'This deletes LiteLayer\'s services, code, configuration and your account.\n'
+    + 'Your drives are only unmounted — the files on them are not touched.\n\n'
+    + 'This cannot be undone. Type REMOVE LITELAYER to confirm:');
+  if (typed == null) return;
+  if (typed.trim().toUpperCase() !== 'REMOVE LITELAYER') {
+    toast('Not removed — the confirmation phrase did not match', 'error', 5000);
+    return;
+  }
+  const password = await askPassword('Confirm removal',
+    'Enter your password to remove LiteLayer from this PC.');
+  if (password == null) return;
+
+  const r = await api('/api/system/uninstall',
+    {method: 'POST', body: JSON.stringify({password, confirm: typed})});
+  if (!r?.ok) {
+    const d = await r.json().catch(() => ({}));
+    toast(d.detail || 'Could not start removal', 'error', 8000);
+    return;
+  }
+  // The service is about to stop, so there is nothing left to poll. Drop the
+  // session and show a terminal state rather than a spinner that waits forever.
+  authToken = null; try { localStorage.removeItem('ll-token'); } catch {}
+  closeSettings();
+  document.getElementById('uninstall-overlay')?.classList.remove('hidden');
+  setTimeout(() => {
+    const el = document.getElementById('uninstall-status');
+    if (el) el.textContent = 'LiteLayer has been removed. You can close this tab. '
+      + 'To reinstall, run the installer from the README on the Pi.';
+    document.querySelector('#uninstall-overlay .spinner')?.classList.add('hidden');
+  }, 20000);
+}
+
 function _waitForRebootThenReload() {
   let wentDown = false, tries = 0;
   const status = document.getElementById('reset-status');

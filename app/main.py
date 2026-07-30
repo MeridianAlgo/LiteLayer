@@ -992,6 +992,65 @@ def system_reset(req: ResetRequest, username: str = Depends(require_auth)):
     return {"status": "resetting"}
 
 
+# ── Remove LiteLayer from this machine ───────────────────────────────────────
+# Irreversible, so it is gated three ways: a valid session, the account
+# password, and a typed confirmation phrase. Reset only needs the password —
+# that one puts the Pi back, this one takes LiteLayer off it.
+
+UNINSTALL_SCRIPT = "/opt/litelayer/installer/uninstall.sh"
+UNINSTALL_LOG = "/tmp/litelayer-uninstall.log"
+UNINSTALL_PHRASE = "REMOVE LITELAYER"
+
+
+def _uninstall_worker() -> None:
+    """Launch the uninstaller detached from this service.
+
+    Two things make a naive subprocess fail here. The script stops
+    litelayer.service, and systemd kills the whole cgroup, so a child of ours
+    dies partway through — hence systemd-run, which starts it as its own
+    transient unit. And the script lives under /opt/litelayer, which it deletes;
+    bash reads a script incrementally, so it is copied to /tmp first and run
+    from there."""
+    import shutil
+    import subprocess
+    try:
+        staged = "/tmp/litelayer-uninstall.sh"
+        shutil.copyfile(UNINSTALL_SCRIPT, staged)
+        subprocess.run(
+            ["systemd-run", "--collect", "--no-block",
+             "--unit=litelayer-uninstall",
+             "--property=StandardOutput=append:" + UNINSTALL_LOG,
+             "--property=StandardError=append:" + UNINSTALL_LOG,
+             "/bin/bash", staged],
+            capture_output=True, text=True, timeout=30)
+    except Exception:  # noqa: BLE001 - the caller has already been answered
+        pass
+
+
+class UninstallRequest(BaseModel):
+    password: Optional[str] = None
+    confirm: Optional[str] = None
+
+
+@app.post("/api/system/uninstall")
+def system_uninstall(req: UninstallRequest, username: str = Depends(require_auth)):
+    """Remove LiteLayer from this machine: services, units, code, config.
+
+    Drive contents are never deleted — the uninstaller unmounts drives and
+    refuses to continue if any of them will not unmount."""
+    if not auth_store.verify_password(username, req.password or ""):
+        raise HTTPException(401, "Password is required to remove LiteLayer")
+    if (req.confirm or "").strip().upper() != UNINSTALL_PHRASE:
+        raise HTTPException(400, f'Type "{UNINSTALL_PHRASE}" to confirm')
+    if not Path(UNINSTALL_SCRIPT).exists():
+        raise HTTPException(500, f"Uninstaller missing at {UNINSTALL_SCRIPT}. "
+                                 "Reinstall or remove LiteLayer by hand.")
+    import threading
+    audit.log("system.uninstall", user=username, detail="LiteLayer removal started")
+    threading.Thread(target=_uninstall_worker, daemon=True, name="ll-uninstall").start()
+    return {"status": "removing", "log": UNINSTALL_LOG}
+
+
 class BootDriveRequest(BaseModel):
     enabled: bool
 

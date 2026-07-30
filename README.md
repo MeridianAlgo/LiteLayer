@@ -41,6 +41,22 @@ bash <(curl -fsSL https://raw.githubusercontent.com/MeridianAlgo/LiteLayer/main/
 Supports Pi 3 → Pi 5, 32- and 64-bit Raspberry Pi OS (Bullseye or newer; Bookworm recommended).
 Full walkthrough in the [setup guide](#complete-setup-guide-pi--litelayer) below.
 
+### Removing it
+
+**Settings → System → Remove LiteLayer**, or from a shell on the Pi:
+
+```bash
+sudo bash /opt/litelayer/installer/uninstall.sh
+```
+
+Removes LiteLayer's services, generated program units, code and configuration
+(including your account). **The files on your drives are never deleted** — the
+uninstaller unmounts drives and aborts without deleting anything if one refuses
+to unmount, since removing a live mountpoint would take the drive's contents with
+it. Shared system packages (Caddy, Python, Avahi, any VPN) are left installed;
+`--purge-caddy` also removes the Caddy config, and `--keep-config` keeps
+`/etc/litelayer`.
+
 ---
 
 ## How it compares
